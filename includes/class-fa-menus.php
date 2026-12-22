@@ -215,12 +215,24 @@ class FA_Menus {
             return;
         }
 
+        // admin.php without ?page= is not a screen but an admin_action_* handler
+        // (e.g. Duplicate Post's admin.php?action=duplicate_post_new_draft). Those run
+        // after admin_init and do their own capability + nonce checks — let them through.
+        if ($pagenow === 'admin.php' && empty($GLOBALS['plugin_page'])) {
+            return;
+        }
+
         $current_slug = $this->current_menu_slug();
         if ($current_slug === '') {
             return;
         }
 
         if (in_array($current_slug, $allowed, true)) {
+            return;
+        }
+
+        // Submenu screens (media-new.php, plugin sub-pages, ...) inherit access from their parent menu.
+        if ($this->is_submenu_of_allowed($current_slug, $allowed)) {
             return;
         }
 
@@ -272,37 +284,122 @@ class FA_Menus {
             return $plugin_page;
         }
 
-        if (!empty($pagenow) && $pagenow === 'edit.php' && !empty($typenow)) {
-            return 'edit.php?post_type=' . $typenow;
+        if (empty($pagenow)) {
+            return '';
         }
 
-        if (!empty($pagenow) && $pagenow === 'post-new.php' && !empty($typenow)) {
-            return 'edit.php?post_type=' . $typenow;
+        if (in_array($pagenow, array('edit.php', 'post-new.php'), true)) {
+            return $this->post_type_menu_slug(!empty($typenow) ? $typenow : 'post');
         }
 
-        if (!empty($pagenow) && in_array($pagenow, array('post.php', 'post-new.php'), true)) {
-            $post_type = 'post';
+        if ($pagenow === 'post.php') {
+            // Links use ?post=ID, the classic editor saves with POST post_ID.
+            $post_id = 0;
             if (!empty($_GET['post'])) {
-                $post = get_post(absint($_GET['post']));
-                if ($post) {
-                    $post_type = $post->post_type;
-                }
-            } elseif (!empty($_GET['post_type'])) {
-                $post_type = sanitize_key(wp_unslash($_GET['post_type']));
+                $post_id = absint($_GET['post']);
+            } elseif (!empty($_POST['post_ID'])) {
+                $post_id = absint($_POST['post_ID']);
             }
-            if ($post_type === 'page') {
-                return 'edit.php?post_type=page';
-            }
-            if ($post_type !== 'post') {
-                return 'edit.php?post_type=' . $post_type;
-            }
+            $post_type = $post_id ? get_post_type($post_id) : '';
+            return $this->post_type_menu_slug($post_type ? $post_type : 'post');
+        }
+
+        if ($pagenow === 'revision.php' && !empty($_REQUEST['revision'])) {
+            $post_type = get_post_type(wp_get_post_parent_id(absint($_REQUEST['revision'])));
+            return $this->post_type_menu_slug($post_type ? $post_type : 'post');
+        }
+
+        // Detail screens that are not listed in any submenu.
+        $parents = array(
+            'comment.php'   => 'edit-comments.php',
+            'user-edit.php' => 'users.php',
+        );
+        if (isset($parents[$pagenow])) {
+            return $parents[$pagenow];
+        }
+
+        return (string) $pagenow;
+    }
+
+    /**
+     * Main menu slug that lists a post type.
+     *
+     * @param string $post_type
+     * @return string
+     */
+    private function post_type_menu_slug($post_type) {
+        if ($post_type === 'post') {
             return 'edit.php';
         }
+        if ($post_type === 'attachment') {
+            return 'upload.php';
+        }
+        return 'edit.php?post_type=' . $post_type;
+    }
 
-        if (!empty($pagenow)) {
-            return (string) $pagenow;
+    /**
+     * Whether the current screen belongs to one of the allowed main menus.
+     *
+     * @param string   $current_slug
+     * @param string[] $allowed
+     * @return bool
+     */
+    private function is_submenu_of_allowed($current_slug, array $allowed) {
+        global $submenu, $plugin_page, $pagenow, $typenow;
+
+        // Term screens: decide by the post types the taxonomy is attached to.
+        if (empty($plugin_page) && in_array($pagenow, array('edit-tags.php', 'term.php'), true)) {
+            $taxonomy = isset($_REQUEST['taxonomy']) ? get_taxonomy(sanitize_key(wp_unslash($_REQUEST['taxonomy']))) : false;
+            if (!$taxonomy) {
+                return false;
+            }
+            $post_types = (array) $taxonomy->object_type;
+            if (!empty($typenow)) {
+                $post_types = array_intersect($post_types, array($typenow));
+            }
+            foreach ($post_types as $post_type) {
+                if (in_array($this->post_type_menu_slug($post_type), $allowed, true)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
-        return '';
+        foreach ($allowed as $parent) {
+            if (empty($submenu[$parent]) || !is_array($submenu[$parent])) {
+                continue;
+            }
+            foreach ($submenu[$parent] as $item) {
+                if (!isset($item[2])) {
+                    continue;
+                }
+                $slug = remove_query_arg('return', html_entity_decode((string) $item[2], ENT_QUOTES));
+                if ($slug === $current_slug) {
+                    return true;
+                }
+                if (!empty($plugin_page)) {
+                    continue;
+                }
+
+                // Same file, and every query arg in the menu link is present in the request.
+                $parts = explode('?', $slug, 2);
+                if ($parts[0] !== $pagenow || !isset($parts[1])) {
+                    continue;
+                }
+                wp_parse_str($parts[1], $args);
+                $matches = true;
+                foreach ($args as $key => $value) {
+                    if (!isset($_GET[$key]) || wp_unslash($_GET[$key]) !== $value) {
+                        $matches = false;
+                        break;
+                    }
+                }
+                if ($matches) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 }
